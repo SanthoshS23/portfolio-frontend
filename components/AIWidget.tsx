@@ -16,12 +16,11 @@ import {
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import type { ChatMessage } from '../types';
+const BASE_URL = process.env.NEXT_PUBLIC_API_URL?.replace(/\/+$/, '');
 
-const BASE_URL = (
-  process.env.NEXT_PUBLIC_API_URL || 'http://localhost:5000'
-).replace(/\/+$/, '');
-
-const CHAT_ENDPOINT = `${BASE_URL}/api/chat/stream`;
+const CHAT_ENDPOINT = BASE_URL
+  ? `${BASE_URL}/api/chat/stream`
+  : null;
 
 type SseEvent = {
   event: string;
@@ -141,6 +140,10 @@ export default function AIWidget() {
     ]);
 
     try {
+      if (!CHAT_ENDPOINT) {
+        throw new Error('NEXT_PUBLIC_API_URL is not configured.');
+      }
+
       const response = await fetch(CHAT_ENDPOINT, {
         method: 'POST',
         headers: {
