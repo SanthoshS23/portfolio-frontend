@@ -4,7 +4,7 @@ import React, { useEffect, useState } from 'react';
 import { motion } from 'framer-motion';
 import { fetchSkills } from '../lib/api';
 import { SkillCategory } from '../types';
-import { Cpu, Server, Terminal, ShieldAlert } from 'lucide-react';
+import { Cpu, Server, Terminal } from 'lucide-react';
 
 interface SkillsSectionProps {
   previewOnly?: boolean;
