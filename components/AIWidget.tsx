@@ -1,82 +1,184 @@
+
 'use client';
 
-// FREE AI SETUP:
-// 1. Go to https://openrouter.ai and sign up (free)
-// 2. Go to Keys → Create Key
-// 3. Paste in .env.local as NEXT_PUBLIC_OPENROUTER_KEY
-// 4. Free models: mistralai/mistral-7b-instruct:free, meta-llama/llama-3-8b-instruct:free
-
-import React, { useState, useRef, useEffect } from 'react';
-import { Sparkles, X, Send, Bot, User, MessageSquare } from 'lucide-react';
+import React, {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from 'react';
+import {
+  Sparkles,
+  X,
+  Send,
+  Bot,
+  User,
+} from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { ChatMessage } from '../types';
+import type { ChatMessage } from '../types';
 
-const BASE_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:5000';
+const BASE_URL = (
+  process.env.NEXT_PUBLIC_API_URL || 'http://localhost:5000'
+).replace(/\/+$/, '');
+
+const CHAT_ENDPOINT = `${BASE_URL}/api/chat/stream`;
+
+type SseEvent = {
+  event: string;
+  data: string;
+};
+
+function parseSseEvent(rawEvent: string): SseEvent | null {
+  let event = 'message';
+  const dataLines: string[] = [];
+
+  for (const line of rawEvent.split(/\r?\n/)) {
+    if (!line || line.startsWith(':')) {
+      continue;
+    }
+
+    const separatorIndex = line.indexOf(':');
+
+    const field =
+      separatorIndex === -1
+        ? line
+        : line.slice(0, separatorIndex);
+
+    let value =
+      separatorIndex === -1
+        ? ''
+        : line.slice(separatorIndex + 1);
+
+    if (value.startsWith(' ')) {
+      value = value.slice(1);
+    }
+
+    if (field === 'event') {
+      event = value;
+    }
+
+    if (field === 'data') {
+      dataLines.push(value);
+    }
+  }
+
+  if (dataLines.length === 0) {
+    return null;
+  }
+
+  return {
+    event,
+    data: dataLines.join('\n'),
+  };
+}
 
 export default function AIWidget() {
   const [isOpen, setIsOpen] = useState(false);
+
   const [messages, setMessages] = useState<ChatMessage[]>([
-    { role: 'assistant', content: 'Hi there!' },
+    {
+      role: 'assistant',
+      content: 'Hi there! Ask me anything about my experience, projects, or skills.',
+    },
   ]);
+
   const [inputValue, setInputValue] = useState('');
   const [isTyping, setIsTyping] = useState(false);
-  
-  const messagesEndRef = useRef<HTMLDivElement>(null);
 
-  // Scroll to bottom whenever messages list changes
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const isSendingRef = useRef(false);
+
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    messagesEndRef.current?.scrollIntoView({
+      behavior: 'smooth',
+      block: 'end',
+    });
   }, [messages, isTyping]);
 
-  const handleSend = async (e: React.FormEvent) => {
+  // Cancel any active request if the widget component unmounts.
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
+
+  const cancelRequest = useCallback(() => {
+    abortControllerRef.current?.abort();
+  }, []);
+
+  const handleSend = async (e: React.FormEvent<HTMLFormElement>) => {
     e.preventDefault();
 
-    if (!inputValue.trim()) return;
+    const messageContent = inputValue.trim();
 
-    const userMessage: ChatMessage = {
-      role: 'user',
-      content: inputValue.trim(),
-    };
+    if (!messageContent || isSendingRef.current) {
+      return;
+    }
 
-    setMessages((prev) => [...prev, userMessage]);
+    isSendingRef.current = true;
+
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
 
     setInputValue('');
     setIsTyping(true);
 
+    const userMessage: ChatMessage = {
+      role: 'user',
+      content: messageContent,
+    };
+
+    // The current message list length gives the new user message's index.
+    const assistantIndex = messages.length + 1;
+    let assistantMessage = '';
+    let assistantMessageCreated = false;
+
+    setMessages((previous) => [
+      ...previous,
+      userMessage,
+    ]);
+
     try {
-      const response = await fetch(
-        `${BASE_URL}/api/chat/stream`,
-        {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            message: userMessage.content,
-          }),
-        }
-      );
+      const response = await fetch(CHAT_ENDPOINT, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'text/event-stream',
+        },
+        body: JSON.stringify({
+          message: messageContent,
+        }),
+        signal: controller.signal,
+      });
 
       if (!response.ok) {
-        throw new Error(`Request failed: ${response.status}`);
+        const errorDetails = await response.text();
+
+        console.error(
+          'Chat API request failed:',
+          response.status,
+          errorDetails,
+        );
+
+        throw new Error(`Chat API returned ${response.status}`);
       }
 
       if (!response.body) {
-        throw new Error('No response stream found');
+        throw new Error('The server did not return a response stream.');
       }
 
-      let assistantMessage = '';
-
-      // Create empty assistant message
-      setMessages((prev) => [
-        ...prev,
+      // Add one assistant message and update it as chunks arrive.
+      setMessages((previous) => [
+        ...previous,
         {
           role: 'assistant',
           content: '',
         },
       ]);
 
-      // Hide typing dots once streaming starts
+      assistantMessageCreated = true;
       setIsTyping(false);
 
       const reader = response.body.getReader();
@@ -84,136 +186,229 @@ export default function AIWidget() {
 
       let buffer = '';
 
-      while (true) {
-        const { done, value } = await reader.read();
+      const handleEvent = (rawEvent: string) => {
+        const parsedEvent = parseSseEvent(rawEvent);
 
-        if (done) {
-          break;
+        if (!parsedEvent) {
+          return;
         }
 
-        buffer += decoder.decode(value, {
-          stream: true,
-        });
+        const { event, data } = parsedEvent;
 
-        const events = buffer.split('\n\n');
+        if (event === 'done') {
+          return;
+        }
 
-        buffer = events.pop() || '';
+        if (event === 'error') {
+          console.error('Chat stream error:', data);
+          throw new Error('The server reported a streaming error.');
+        }
 
-        for (const event of events) {
-          if (!event.startsWith('data:')) {
-            continue;
+        if (!data) {
+          return;
+        }
+
+        assistantMessage += data;
+
+        setMessages((previous) =>
+          previous.map((message, index) =>
+            index === assistantIndex
+              ? {
+                  ...message,
+                  content: assistantMessage,
+                }
+              : message,
+          ),
+        );
+      };
+
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+
+          if (done) {
+            break;
           }
 
-          const text = event
-            .replace('data:', '')
-            .trim();
-
-          if (
-            !text ||
-            text === 'completed'
-          ) {
-            continue;
-          }
-
-          assistantMessage += text;
-
-          setMessages((prev) => {
-            const updated = [...prev];
-
-            updated[updated.length - 1] = {
-              role: 'assistant',
-              content: assistantMessage,
-            };
-
-            return updated;
+          // SSE events are separated by a blank line.
+          buffer += decoder.decode(value, {
+            stream: true,
           });
+
+          buffer = buffer.replace(/\r\n/g, '\n');
+
+          const events = buffer.split('\n\n');
+          buffer = events.pop() ?? '';
+
+          for (const rawEvent of events) {
+            handleEvent(rawEvent);
+          }
         }
+
+        // Process any remaining bytes and the final buffered event.
+        buffer += decoder.decode();
+
+        buffer = buffer.replace(/\r\n/g, '\n');
+
+        if (buffer.trim()) {
+          handleEvent(buffer);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+
+      if (!assistantMessage.trim()) {
+        setMessages((previous) =>
+          previous.map((message, index) =>
+            index === assistantIndex
+              ? {
+                  ...message,
+                  content: 'I could not generate a response. Please try again.',
+                }
+              : message,
+          ),
+        );
       }
     } catch (error) {
+      if (error instanceof Error && error.name === 'AbortError') {
+        return;
+      }
+
       console.error('Chat Error:', error);
 
-      setMessages((prev) => [
-        ...prev,
-        {
-          role: 'assistant',
-          content:
-            'Sorry, something went wrong. Please try again.',
-        },
-      ]);
+      const errorMessage =
+        'Sorry, something went wrong. Please try again.';
+
+      if (assistantMessageCreated) {
+        setMessages((previous) =>
+          previous.map((message, index) =>
+            index === assistantIndex
+              ? {
+                  ...message,
+                  content: assistantMessage
+                    ? `${assistantMessage}\n\n${errorMessage}`
+                    : errorMessage,
+                }
+              : message,
+          ),
+        );
+      } else {
+        setMessages((previous) => [
+          ...previous,
+          {
+            role: 'assistant',
+            content: errorMessage,
+          },
+        ]);
+      }
     } finally {
+      isSendingRef.current = false;
+      abortControllerRef.current = null;
       setIsTyping(false);
     }
   };
 
   return (
     <>
-      {/* Floating Chat Bubble Icon */}
+      {/* Floating Chat Bubble */}
       <div className="fixed bottom-6 right-6 z-50">
         <motion.button
-          onClick={() => setIsOpen(!isOpen)}
+          type="button"
+          onClick={() => setIsOpen((previous) => !previous)}
           whileHover={{ scale: 1.1 }}
           whileTap={{ scale: 0.9 }}
-          className="w-14 h-14 rounded-full bg-gradient-to-tr from-indigo-600 to-purple-600 flex items-center justify-center text-white shadow-[0_4px_20px_rgba(99,102,241,0.55)] border border-indigo-500/20 focus:outline-none"
+          aria-label={isOpen ? 'Close AI chat' : 'Open AI chat'}
+          aria-expanded={isOpen}
+          className="flex h-14 w-14 items-center justify-center rounded-full border border-indigo-500/20 bg-gradient-to-tr from-indigo-600 to-purple-600 text-white shadow-[0_4px_20px_rgba(99,102,241,0.55)] focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400"
         >
-          {isOpen ? <X className="w-6 h-6" /> : <Sparkles className="w-6 h-6 animate-pulse" />}
+          {isOpen ? (
+            <X className="h-6 w-6" />
+          ) : (
+            <Sparkles className="h-6 w-6 animate-pulse" />
+          )}
         </motion.button>
       </div>
 
-      {/* Slide-Up Chat Panel */}
+      {/* Chat Panel */}
       <AnimatePresence>
         {isOpen && (
           <motion.div
             initial={{ opacity: 0, y: 100, scale: 0.95 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
             exit={{ opacity: 0, y: 100, scale: 0.95 }}
-            transition={{ type: 'spring', damping: 25, stiffness: 220 }}
-            className="fixed z-50 md:bottom-24 md:right-6 md:w-[320px] md:h-[450px] w-full h-[55vh] bottom-0 right-0 glass-panel md:rounded-3xl rounded-t-3xl shadow-2xl flex flex-col border border-white/10 overflow-hidden"
+            transition={{
+              type: 'spring',
+              damping: 25,
+              stiffness: 220,
+            }}
+            className="glass-panel fixed bottom-0 right-0 z-50 flex h-[55vh] w-full flex-col overflow-hidden rounded-t-3xl border border-white/10 shadow-2xl md:bottom-24 md:right-6 md:h-[450px] md:w-[360px] md:rounded-3xl"
+            role="dialog"
+            aria-label="AI portfolio chat"
           >
             {/* Header */}
-            <div className="px-5 py-4 border-b border-white/10 bg-slate-950/70 flex items-center justify-between">
+            <div className="flex items-center justify-between border-b border-white/10 bg-slate-950/70 px-5 py-4">
               <div className="flex items-center gap-2">
-                <div className="w-8 h-8 rounded-lg bg-indigo-600/20 text-indigo-400 flex items-center justify-center">
-                  <Bot className="w-5 h-5" />
+                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-600/20 text-indigo-400">
+                  <Bot className="h-5 w-5" />
                 </div>
+
                 <div>
-                  <h4 className="text-sm font-bold text-white">AI Bot</h4>
-                  <span className="text-[10px] text-emerald-400 flex items-center gap-1 font-semibold">
-                    <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping inline-block" />
-                    Online
+                  <h4 className="text-sm font-bold text-white">
+                    Portfolio AI
+                  </h4>
+
+                  <span className="flex items-center gap-1 text-[10px] font-semibold text-emerald-400">
+                    <span className="inline-block h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
+                    Ready to help
                   </span>
                 </div>
               </div>
+
               <button
+                type="button"
                 onClick={() => setIsOpen(false)}
-                className="text-slate-400 hover:text-white p-1 rounded-lg hover:bg-white/5 transition-colors"
+                aria-label="Close chat"
+                className="rounded-lg p-1 text-slate-400 transition-colors hover:bg-white/5 hover:text-white"
               >
-                <X className="w-5 h-5" />
+                <X className="h-5 w-5" />
               </button>
             </div>
 
-            {/* Message Feed Area */}
-            <div className="flex-1 overflow-y-auto p-4 space-y-4 bg-slate-900/10">
-              {messages.map((msg, index) => {
-                const isUser = msg.role === 'user';
+            {/* Messages */}
+            <div
+              className="flex-1 space-y-4 overflow-y-auto bg-slate-900/10 p-4"
+              aria-live="polite"
+              aria-relevant="additions text"
+            >
+              {messages.map((message, index) => {
+                const isUser = message.role === 'user';
+
                 return (
-                  <div key={index} className={`flex gap-2.5 ${isUser ? 'justify-end' : 'justify-start'}`}>
+                  <div
+                    key={`${message.role}-${index}`}
+                    className={`flex gap-2.5 ${
+                      isUser ? 'justify-end' : 'justify-start'
+                    }`}
+                  >
                     {!isUser && (
-                      <div className="w-7 h-7 rounded-full bg-indigo-600/10 text-indigo-400 flex items-center justify-center shrink-0 border border-indigo-500/10 text-xs">
-                        <Bot className="w-4 h-4" />
+                      <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-indigo-500/10 bg-indigo-600/10 text-indigo-400">
+                        <Bot className="h-4 w-4" />
                       </div>
                     )}
+
                     <div
-                      className={`max-w-[75%] px-4 py-2.5 rounded-2xl text-sm leading-relaxed ${
+                      className={`max-w-[82%] whitespace-pre-wrap break-words rounded-2xl px-4 py-2.5 text-sm leading-relaxed ${
                         isUser
-                          ? 'bg-indigo-600 text-white rounded-tr-none shadow-[0_2px_10px_rgba(99,102,241,0.2)]'
-                          : 'bg-slate-950/60 border border-white/5 text-slate-200 rounded-tl-none'
+                          ? 'rounded-tr-none bg-indigo-600 text-white shadow-[0_2px_10px_rgba(99,102,241,0.2)]'
+                          : 'rounded-tl-none border border-white/5 bg-slate-950/60 text-slate-200'
                       }`}
                     >
-                      {msg.content}
+                      {message.content}
                     </div>
+
                     {isUser && (
-                      <div className="w-7 h-7 rounded-full bg-purple-600/10 text-purple-400 flex items-center justify-center shrink-0 border border-purple-500/10 text-xs">
-                        <User className="w-4 h-4" />
+                      <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-purple-500/10 bg-purple-600/10 text-purple-400">
+                        <User className="h-4 w-4" />
                       </div>
                     )}
                   </div>
@@ -222,36 +417,66 @@ export default function AIWidget() {
 
               {/* Typing Indicator */}
               {isTyping && (
-                <div className="flex gap-2.5 justify-start">
-                  <div className="w-7 h-7 rounded-full bg-indigo-600/10 text-indigo-400 flex items-center justify-center shrink-0 border border-indigo-500/10">
-                    <Bot className="w-4 h-4" />
+                <div className="flex justify-start gap-2.5">
+                  <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-indigo-500/10 bg-indigo-600/10 text-indigo-400">
+                    <Bot className="h-4 w-4" />
                   </div>
-                  <div className="bg-slate-950/60 border border-white/5 px-4 py-3.5 rounded-2xl rounded-tl-none flex items-center gap-1.5">
-                    <span className="w-2 h-2 rounded-full bg-indigo-500 animate-bounce" style={{ animationDelay: '0ms' }} />
-                    <span className="w-2 h-2 rounded-full bg-indigo-500 animate-bounce" style={{ animationDelay: '150ms' }} />
-                    <span className="w-2 h-2 rounded-full bg-indigo-500 animate-bounce" style={{ animationDelay: '300ms' }} />
+
+                  <div className="flex items-center gap-1.5 rounded-2xl rounded-tl-none border border-white/5 bg-slate-950/60 px-4 py-3.5">
+                    <span
+                      className="h-2 w-2 animate-bounce rounded-full bg-indigo-500"
+                      style={{ animationDelay: '0ms' }}
+                    />
+                    <span
+                      className="h-2 w-2 animate-bounce rounded-full bg-indigo-500"
+                      style={{ animationDelay: '150ms' }}
+                    />
+                    <span
+                      className="h-2 w-2 animate-bounce rounded-full bg-indigo-500"
+                      style={{ animationDelay: '300ms' }}
+                    />
                   </div>
                 </div>
               )}
+
               <div ref={messagesEndRef} />
             </div>
 
-            {/* Input Form Footer */}
-            <form onSubmit={handleSend} className="p-3 bg-slate-950/70 border-t border-white/10 flex gap-2">
+            {/* Input */}
+            <form
+              onSubmit={handleSend}
+              className="flex gap-2 border-t border-white/10 bg-slate-950/70 p-3"
+            >
               <input
+                ref={inputRef}
                 type="text"
                 value={inputValue}
-                onChange={(e) => setInputValue(e.target.value)}
-                placeholder="Tell me your queries..."
-                className="flex-1 bg-slate-900/60 border border-white/5 rounded-xl px-4 py-2 text-sm text-slate-100 placeholder-slate-500 focus:outline-none focus:border-indigo-500/50"
+                onChange={(event) => setInputValue(event.target.value)}
+                placeholder="Ask about my experience..."
+                aria-label="Your message"
+                autoComplete="off"
+                className="min-w-0 flex-1 rounded-xl border border-white/5 bg-slate-900/60 px-4 py-2 text-sm text-slate-100 placeholder-slate-500 focus:border-indigo-500/50 focus:outline-none"
               />
-              <button
-                type="submit"
-                disabled={!inputValue.trim()}
-                className="w-10 h-10 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white flex items-center justify-center shrink-0 disabled:opacity-50 disabled:cursor-not-allowed transition-all shadow-md shadow-indigo-600/25"
-              >
-                <Send className="w-4.5 h-4.5" />
-              </button>
+
+              {isTyping ? (
+                <button
+                  type="button"
+                  onClick={cancelRequest}
+                  aria-label="Stop generating response"
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-slate-700 text-white transition-colors hover:bg-slate-600"
+                >
+                  <X className="h-5 w-5" />
+                </button>
+              ) : (
+                <button
+                  type="submit"
+                  disabled={!inputValue.trim()}
+                  aria-label="Send message"
+                  className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-indigo-600 text-white shadow-md shadow-indigo-600/25 transition-all hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  <Send className="h-4.5 w-4.5" />
+                </button>
+              )}
             </form>
           </motion.div>
         )}
